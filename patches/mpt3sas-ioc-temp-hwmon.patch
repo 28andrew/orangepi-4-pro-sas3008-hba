@@ -1,0 +1,150 @@
+--- a/drivers/scsi/mpt3sas/mpt3sas_config.c
++++ b/drivers/scsi/mpt3sas/mpt3sas_config.c
+@@ -942,6 +942,42 @@
+ }
+ 
+ /**
++ * mpt3sas_config_get_iounit_pg7 - obtain iounit page 7 (IOC temperature)
++ * @ioc: per adapter object
++ * @mpi_reply: reply mf payload returned from firmware
++ * @config_page: contents of the config page
++ * Context: sleep.
++ *
++ * Return: 0 for success, non-zero for failure.
++ */
++int
++mpt3sas_config_get_iounit_pg7(struct MPT3SAS_ADAPTER *ioc,
++	Mpi2ConfigReply_t *mpi_reply, Mpi2IOUnitPage7_t *config_page)
++{
++	Mpi2ConfigRequest_t mpi_request;
++	int r;
++
++	memset(&mpi_request, 0, sizeof(Mpi2ConfigRequest_t));
++	mpi_request.Function = MPI2_FUNCTION_CONFIG;
++	mpi_request.Action = MPI2_CONFIG_ACTION_PAGE_HEADER;
++	mpi_request.Header.PageType = MPI2_CONFIG_PAGETYPE_IO_UNIT;
++	mpi_request.Header.PageNumber = 7;
++	mpi_request.Header.PageVersion = MPI2_IOUNITPAGE7_PAGEVERSION;
++	ioc->build_zero_len_sge_mpi(ioc, &mpi_request.PageBufferSGE);
++	r = _config_request(ioc, &mpi_request, mpi_reply,
++	    MPT3_CONFIG_PAGE_DEFAULT_TIMEOUT, NULL, 0);
++	if (r)
++		goto out;
++
++	mpi_request.Action = MPI2_CONFIG_ACTION_PAGE_READ_CURRENT;
++	r = _config_request(ioc, &mpi_request, mpi_reply,
++	    MPT3_CONFIG_PAGE_DEFAULT_TIMEOUT, config_page,
++	    sizeof(*config_page));
++ out:
++	return r;
++}
++
++/**
+  * mpt3sas_config_get_ioc_pg8 - obtain ioc page 8
+  * @ioc: per adapter object
+  * @mpi_reply: reply mf payload returned from firmware
+--- a/drivers/scsi/mpt3sas/mpt3sas_base.h
++++ b/drivers/scsi/mpt3sas/mpt3sas_base.h
+@@ -1875,6 +1875,8 @@
+ 	*mpi_reply, Mpi2IOUnitPage1_t *config_page);
+ int mpt3sas_config_get_iounit_pg8(struct MPT3SAS_ADAPTER *ioc, Mpi2ConfigReply_t
+ 	*mpi_reply, Mpi2IOUnitPage8_t *config_page);
++int mpt3sas_config_get_iounit_pg7(struct MPT3SAS_ADAPTER *ioc, Mpi2ConfigReply_t
++	*mpi_reply, Mpi2IOUnitPage7_t *config_page);
+ int mpt3sas_config_get_sas_iounit_pg1(struct MPT3SAS_ADAPTER *ioc,
+ 	Mpi2ConfigReply_t *mpi_reply, Mpi2SasIOUnitPage1_t *config_page,
+ 	u16 sz);
+--- a/drivers/scsi/mpt3sas/mpt3sas_scsih.c
++++ b/drivers/scsi/mpt3sas/mpt3sas_scsih.c
+@@ -55,6 +55,7 @@
+ #include <linux/aer.h>
+ #include <linux/raid_class.h>
+ #include <linux/blk-mq-pci.h>
++#include <linux/hwmon.h>
+ #include <asm/unaligned.h>
+ 
+ #include "mpt3sas_base.h"
+@@ -12064,6 +12065,74 @@
+ 	return 0;
+ }
+ 
++/* Expose the IOC temperature (IO Unit Page 7) as a hwmon sensor so
++ * standard tools (sensors, telegraf, etc.) can read it. */
++static int
++_scsih_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++	u32 attr, int channel, long *val)
++{
++	struct MPT3SAS_ADAPTER *ioc = dev_get_drvdata(dev);
++	Mpi2ConfigReply_t mpi_reply;
++	Mpi2IOUnitPage7_t pg7;
++	u16 temp;
++
++	if (mpt3sas_config_get_iounit_pg7(ioc, &mpi_reply, &pg7))
++		return -EIO;
++	temp = le16_to_cpu(pg7.IOCTemperature);
++	switch (pg7.IOCTemperatureUnits) {
++	case MPI2_IOUNITPAGE7_IOC_TEMP_CELSIUS:
++		*val = (long)temp * 1000;
++		return 0;
++	case MPI2_IOUNITPAGE7_IOC_TEMP_FAHRENHEIT:
++		*val = ((long)temp - 32) * 5000 / 9;
++		return 0;
++	default:
++		return -ENODATA;
++	}
++}
++
++static umode_t
++_scsih_hwmon_is_visible(const void *data, enum hwmon_sensor_types type,
++	u32 attr, int channel)
++{
++	return 0444;
++}
++
++static const struct hwmon_channel_info *_scsih_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_ops _scsih_hwmon_ops = {
++	.is_visible = _scsih_hwmon_is_visible,
++	.read = _scsih_hwmon_read,
++};
++
++static const struct hwmon_chip_info _scsih_hwmon_chip_info = {
++	.ops = &_scsih_hwmon_ops,
++	.info = _scsih_hwmon_info,
++};
++
++static void
++_scsih_hwmon_register(struct MPT3SAS_ADAPTER *ioc)
++{
++	Mpi2ConfigReply_t mpi_reply;
++	Mpi2IOUnitPage7_t pg7;
++	struct device *hdev;
++
++	/* skip if the firmware doesn't report a temperature */
++	if (mpt3sas_config_get_iounit_pg7(ioc, &mpi_reply, &pg7))
++		return;
++	if (pg7.IOCTemperatureUnits == MPI2_IOUNITPAGE7_IOC_TEMP_NOT_PRESENT)
++		return;
++
++	hdev = devm_hwmon_device_register_with_info(&ioc->pdev->dev,
++	    "mpt3sas", ioc, &_scsih_hwmon_chip_info, NULL);
++	if (IS_ERR(hdev))
++		ioc_warn(ioc, "hwmon registration failed: %ld\n",
++		    PTR_ERR(hdev));
++}
++
+ /**
+  * _scsih_probe - attach and add scsi host
+  * @pdev: PCI device struct
+@@ -12339,6 +12408,8 @@
+ 		goto out_attach_fail;
+ 	}
+ 
++	_scsih_hwmon_register(ioc);
++
+ 	if (ioc->is_warpdrive) {
+ 		if (ioc->mfg_pg10_hide_flag ==  MFG_PAGE10_EXPOSE_ALL_DISKS)
+ 			ioc->hide_drives = 0;

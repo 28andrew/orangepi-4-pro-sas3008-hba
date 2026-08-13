@@ -10,4 +10,7 @@
 obj-m += irq_poll.o
 obj-m += raid_class.o
 obj-m += scsi_transport_sas.o
+# hwmon core (CONFIG_HWMON is unset in the vendor kernel); needed for the
+# IOC-temperature sensor our mpt3sas registers
+obj-m += hwmon.o
 obj-m += mpt3sas/

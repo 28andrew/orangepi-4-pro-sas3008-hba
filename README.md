@@ -27,9 +27,11 @@ signals. This part of the setup was never the problem, for what it's worth.
 ```
 overlay/pcie-gen1.dts                   device tree overlay forcing the PCIe link to Gen1
 patches/mpt3sas-msi-fallback.patch      the mpt3sas MSI fix (applies to a 5.15 tree)
+patches/mpt3sas-ioc-temp-hwmon.patch    optional: expose the HBA temperature via hwmon/sensors
 patches/md-Makefile-dm-builtin.patch    only needed if you also build dm-mod out of tree
 dkms/mpt3sas-sunxi-1.0/                 DKMS package: mpt3sas + deps + irq_poll shim
 dkms/md-crypt-sunxi-1.0/                DKMS package: md/raid456/dm-crypt (kernel lacks those too)
+tools/mpt3sas-ioc-temp.c                standalone HBA temperature reader (no kernel changes)
 ```
 
 The DKMS directories contain the build glue (dkms.conf, Makefiles, and the
@@ -161,6 +163,7 @@ sudo cp $K/drivers/scsi/raid_class.c $K/drivers/scsi/scsi_transport_sas.c \
         $K/drivers/scsi/scsi_sas_internal.h $S/
 sudo cp $K/drivers/scsi/mpt3sas/*.c $K/drivers/scsi/mpt3sas/*.h $S/mpt3sas/
 sudo cp -r $K/drivers/scsi/mpt3sas/mpi $S/mpt3sas/
+sudo cp $K/drivers/hwmon/hwmon.c $S/       # for the hwmon temperature sensor
 # (keep the repo's Makefiles — don't overwrite them with the kernel's)
 
 # apply the MSI patch (see Problem 3)
@@ -245,6 +248,43 @@ scsi 0:0:0:0: Direct-Access     HGST     HUS724040ALS640
 (The "MSI-X" in that log line is just the driver's label; it's a single
 plain MSI vector.) All five drives appeared and have been solid since —
 one MSI vector and a single reply queue is nothing for five spinning disks.
+
+## Bonus: reading the HBA temperature
+
+The SAS3008 runs hot and is designed for server airflow, so once it worked I
+wanted to watch its temperature. The IOC reports it in MPI IO Unit Page 7,
+which is what storcli reads — but Broadcom doesn't ship arm64 tools, and this
+kernel doesn't expose it anywhere.
+
+Two options in this repo:
+
+**Userspace, no kernel changes:** `tools/mpt3sas-ioc-temp.c` sends the
+config-page request through the `/dev/mpt3ctl` passthrough, same mechanism
+storcli uses. One firmware quirk: this SAS3008 rejects the usual two-step
+header-then-read sequence through the passthrough (`IOCStatus 0x0003`,
+invalid SGL, on the zero-length step), so the tool does a direct
+READ_CURRENT with a supplied length. Also note the ioctl number encodes
+`sizeof(struct mpt3_ioctl_command)`, so the struct must keep its `mf[1]`
+flexible tail — size the buffer separately or the ioctl returns ENOTTY.
+
+```
+gcc -O2 -o hba-temp tools/mpt3sas-ioc-temp.c
+sudo ./hba-temp
+SAS3008 IOC temperature: 47 C
+```
+
+**Proper hwmon integration:** `patches/mpt3sas-ioc-temp-hwmon.patch` adds an
+IO Unit Page 7 getter to `mpt3sas_config.c` and registers a hwmon sensor at
+probe, so `sensors` and anything hwmon-aware just sees it. One more vendor
+kernel surprise here: `CONFIG_HWMON` isn't set either — there is no hwmon
+subsystem at all on this image, which is why `sensors` shows nothing even
+for the SoC. hwmon is tristate, so the DKMS package builds
+`drivers/hwmon/hwmon.c` as a module too (copy it in next to the other
+sources) and `mpt3sas.ko` picks it up as a dependency. If you take this
+route, note the `KCFLAGS` defines in the dkms.conf: without
+`CONFIG_SCSI_SAS_ATTRS_MODULE` defined at compile time, the scsi headers
+emit inline no-op stubs of the rphy helpers and things break in confusing
+ways.
 
 ## Summary of gotchas
 
