@@ -1,0 +1,28 @@
+--- a/drivers/scsi/mpt3sas/mpt3sas_base.c
++++ b/drivers/scsi/mpt3sas/mpt3sas_base.c
+@@ -3344,7 +3344,15 @@
+ static int
+ _base_alloc_irq_vectors(struct MPT3SAS_ADAPTER *ioc)
+ {
+-	int i, irq_flags = PCI_IRQ_MSIX;
++	/*
++	 * The sunxi PCIe host's MSI irq domain supports plain MSI but not
++	 * MSI-X, and pci_msi_supported() rejects min_vecs = 0, so the MSI
++	 * fallback inside pci_alloc_irq_vectors_affinity() never runs with
++	 * the stock arguments (high_iops_queues = 0). Allow MSI explicitly
++	 * and floor min_vecs at 1 so a single-message MSI can be used
++	 * instead of the unreliable edge-modeled legacy INTx.
++	 */
++	int i, irq_flags = PCI_IRQ_MSIX | PCI_IRQ_MSI;
+ 	struct irq_affinity desc = { .pre_vectors = ioc->high_iops_queues };
+ 	struct irq_affinity *descp = &desc;
+ 	/*
+@@ -3363,7 +3371,7 @@
+ 	    ioc->reply_queue_count, nr_msix_vectors);
+ 
+ 	i = pci_alloc_irq_vectors_affinity(ioc->pdev,
+-	    ioc->high_iops_queues,
++	    max(ioc->high_iops_queues, 1),
+ 	    nr_msix_vectors, irq_flags, descp);
+ 
+ 	return i;

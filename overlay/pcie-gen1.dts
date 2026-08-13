@@ -1,0 +1,21 @@
+/dts-v1/;
+/plugin/;
+
+/* Force the A733 PCIe root complex to Gen1 (2.5 GT/s).
+ * Workaround for A733 PCIe link-training failures with some endpoints
+ * when Gen3 speeds are advertised (see orangepi-4-pro-nvme-fix).
+ * Applies to /soc@3000000/pcie@6000000 (M.2 M-key slot).
+ *
+ * Build:    dtc -@ -I dts -O dtb -o pcie-gen1.dtbo pcie-gen1.dts
+ * Install:  cp pcie-gen1.dtbo /boot/overlay-user/
+ *           echo "user_overlays=pcie-gen1" >> /boot/orangepiEnv.txt
+ * Revert:   remove that line from /boot/orangepiEnv.txt
+ */
+/ {
+	fragment@0 {
+		target-path = "/soc@3000000/pcie@6000000";
+		__overlay__ {
+			max-link-speed = <1>;
+		};
+	};
+};
